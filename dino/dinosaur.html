@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dino</title><link rel="icon" href="data:,">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#05070b;font:14px system-ui,sans-serif;color:#dfe8f5}
+canvas{display:block}
+#bar{position:fixed;left:0;right:0;bottom:8px;display:flex;flex-wrap:wrap;gap:6px;justify-content:center;padding:0 6px}
+button{font:inherit;color:inherit;background:#151c28cc;border:1px solid #3a475c;border-radius:8px;padding:9px 11px;cursor:pointer}
+button[aria-pressed=true]{background:#1f7a55;border-color:#5fd6a2}
+#count{align-self:center;min-width:2.5em;text-align:center}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+</head><body>
+<div id="bar"><button id="play">Play</button><span id="count" aria-live="polite">0/5</span></div>
+<script type="module">
+import * as THREE from 'three';
+const V = THREE.Vector3, {smoothstep, clamp, lerp} = THREE.MathUtils;
+
+const renderer = new THREE.WebGLRenderer();
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.VSMShadowMap;
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x070a12);
+const camera = new THREE.PerspectiveCamera(42, 1, 0.3, 150);
+
+/* ---------- body: distance function + surface nets ---------- */
+// round cones: [ax,ay,az,ra, bx,by,bz,rb]
+const body = [
+  [-.3,3.4,0,1.05, 1.3,3.7,0,.95], [1.3,3.7,0,.95, 2.4,4.1,0,.6],
+  [2.3,4.1,0,.6, 3.3,4.9,0,.46], // neck
+  [-.3,3.4,0,.9, -2.4,3.3,0,.55], [-2.4,3.3,0,.55, -4.4,3.1,0,.3], [-4.4,3.1,0,.3, -6.4,3.35,0,.07], // tail
+  // skull, snout, brow ridges
+  [3.3,5.05,0,.6, 4.0,5.15,0,.55], [4.0,5.1,0,.46, 5.15,4.92,0,.27],
+  [3.8,5.52,.38,.17, 4.35,5.42,.31,.11], [3.8,5.52,-.38,.17, 4.35,5.42,-.31,.11],
+];
+for (const s of [1,-1]) {
+  const f = s > 0 ? .5 : -.45; // one foot forward, one back
+  body.push(
+    [-.1,3.3,s*.75,.68, .7+f*.6,2.1,s*.95,.36],      // thigh
+    [.7+f*.6,2.1,s*.95,.34, -.2+f,.9,s*.95,.21],     // shin
+    [-.2+f,.9,s*.95,.21, .15+f,.2,s*.95,.17],        // metatarsus
+    [1.8,3.5,s*.7,.2, 2.15,2.85,s*.85,.13], [2.15,2.85,s*.85,.13, 2.75,2.9,s*.82,.09], // arm
+  );
+  for (const t of [-.32,0,.32]) body.push([.15+f,.2,s*.95,.17, .85+f-Math.abs(t)*.5,.11,s*.95+t,.09]);
+}
+const jaw = [[3.45,4.72,0,.34, 4.0,4.3,0,.27], [4.0,4.3,0,.27, 4.9,4.06,0,.16]];
+
+function cone(x,y,z,c) {
+  const dx=c[4]-c[0], dy=c[5]-c[1], dz=c[6]-c[2];
+  const h = clamp(((x-c[0])*dx+(y-c[1])*dy+(z-c[2])*dz)/(dx*dx+dy*dy+dz*dz),0,1);
+  return Math.hypot(x-c[0]-dx*h, y-c[1]-dy*h, z-c[2]-dz*h) - (c[3]+(c[7]-c[3])*h);
+}
+const smin = (a,b,k) => { const h = Math.max(k-Math.abs(a-b),0)/k; return Math.min(a,b)-h*h*k*.25; };
+const group = (list,x,y,z,k) => list.reduce((d,c) => smin(d,cone(x,y,z,c),k), 1e3);
+const sdf = (x,y,z) => smin(group(body,x,y,z,.28), group(jaw,x,y,z,.2), .14);
+
+function surfaceNets(f, lo, hi, step) {
+  const n = lo.map((v,i) => Math.ceil((hi[i]-v)/step)+1), [nx,ny,nz] = n;
+  const val = new Float32Array(nx*ny*nz), id = new Int32Array(nx*ny*nz).fill(-1), pos = [], idx = [];
+  const at = (i,j,k) => i+nx*(j+ny*k);
+  for (let k=0;k<nz;k++) for (let j=0;j<ny;j++) for (let i=0;i<nx;i++)
+    val[at(i,j,k)] = f(lo[0]+i*step, lo[1]+j*step, lo[2]+k*step);
+  for (let k=0;k<nz-1;k++) for (let j=0;j<ny-1;j++) for (let i=0;i<nx-1;i++) {
+    let sx=0, sy=0, sz=0, c=0;
+    for (let e=0;e<12;e++) { // 12 cell edges: axis a, offsets u,v
+      const a = e>>2, p=[0,0,0], q=[0,0,0];
+      p[(a+1)%3]=q[(a+1)%3]=e&1; p[(a+2)%3]=q[(a+2)%3]=(e>>1)&1; q[a]=1;
+      const d0 = val[at(i+p[0],j+p[1],k+p[2])], d1 = val[at(i+q[0],j+q[1],k+q[2])];
+      if ((d0<0) === (d1<0)) continue;
+      const t = d0/(d0-d1);
+      sx+=p[0]+(q[0]-p[0])*t; sy+=p[1]+(q[1]-p[1])*t; sz+=p[2]+(q[2]-p[2])*t; c++;
+    }
+    if (c) { id[at(i,j,k)] = pos.length/3; pos.push(lo[0]+(i+sx/c)*step, lo[1]+(j+sy/c)*step, lo[2]+(k+sz/c)*step); }
+  }
+  const s = [1,nx,nx*ny];
+  for (let k=1;k<nz-1;k++) for (let j=1;j<ny-1;j++) for (let i=1;i<nx-1;i++) for (let a=0;a<3;a++) {
+    const o = at(i,j,k), inA = val[o]<0;
+    if (inA === (val[o+s[a]]<0)) continue;
+    const u = s[(a+1)%3], v = s[(a+2)%3];
+    const q = [id[o-u-v], id[o-v], id[o], id[o-u]];
+    if (!inA) q.reverse();
+    idx.push(q[0],q[1],q[2], q[0],q[2],q[3]);
+  }
+  return {pos, idx};
+}
+
+const {pos, idx} = surfaceNets(sdf, [-6.7,-.15,-1.9], [5.7,6.0,1.9], .075);
+const N = pos.length/3, nor = new Float32Array(N*3), col = new Float32Array(N*3);
+const back = new THREE.Color(0x1f4a22), belly = new THREE.Color(0xc9bd8c), mouth = new THREE.Color(0x5c1c1c), tmp = new THREE.Color();
+for (let i=0;i<N;i++) {
+  const x=pos[i*3], y=pos[i*3+1], z=pos[i*3+2], e=.02;
+  const n = new V(sdf(x+e,y,z)-sdf(x-e,y,z), sdf(x,y+e,z)-sdf(x,y-e,z), sdf(x,y,z+e)-sdf(x,y,z-e)).normalize();
+  n.toArray(nor, i*3);
+  tmp.copy(back).lerp(belly, smoothstep(-n.y, -.15, .7));
+  tmp.multiplyScalar(1 - .35*smoothstep(Math.sin(x*5+Math.sin(y*3)*1.5), .5, 1)*smoothstep(n.y,0,.6)); // back stripes
+  const inMouth = x>3.6 && x<5.3 && Math.abs(z)<.34 && ((y>4.35&&y<4.9&&n.y<-.4) || (y<4.7&&y>4.1&&n.y>.5));
+  if (inMouth) tmp.copy(mouth);
+  tmp.toArray(col, i*3);
+}
+const geo = new THREE.BufferGeometry();
+geo.setIndex(idx);
+geo.setAttribute('position', new THREE.Float32BufferAttribute(pos.slice(),3));
+geo.setAttribute('normal', new THREE.BufferAttribute(nor.slice(),3));
+geo.setAttribute('color', new THREE.BufferAttribute(col,3));
+geo.setAttribute('rest', new THREE.Float32BufferAttribute(pos,3));
+
+/* ---------- materials ---------- */
+function scaled(params, scale) {
+  const m = new THREE.MeshStandardMaterial(params);
+  m.onBeforeCompile = s => {
+    s.vertexShader = 'attribute vec3 rest; varying vec3 vRest;\n' + s.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vRest = rest;');
+    s.fragmentShader = `varying vec3 vRest;
+      vec3 h3(vec3 p){return fract(sin(vec3(dot(p,vec3(127.1,311.7,74.7)),dot(p,vec3(269.5,183.3,246.1)),dot(p,vec3(113.5,271.9,124.6))))*43758.5453);}
+      float scales(vec3 p){vec3 i=floor(p),f=fract(p);float a=8.,b=8.;
+        for(int x=-1;x<=1;x++)for(int y=-1;y<=1;y++)for(int z=-1;z<=1;z++){vec3 g=vec3(x,y,z);float d=length(g+h3(i+g)-f);if(d<a){b=a;a=d;}else b=min(b,d);}
+        return smoothstep(0.,.25,b-a);}
+      ` + s.fragmentShader
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        float sc = scales(vRest*${scale.toFixed(1)});
+        roughnessFactor = mix(.85, roughnessFactor, sc);`)
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        { vec3 sx=dFdx(-vViewPosition), sy=dFdy(-vViewPosition), r1=cross(sy,normal), r2=cross(normal,sx);
+          float det=dot(sx,r1); vec3 g=sign(det)*(dFdx(sc)*r1+dFdy(sc)*r2);
+          normal=normalize(abs(det)*normal - .018*g); }`)
+      .replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.rgb *= .65 + .35*scales(vRest*' + scale.toFixed(1) + ');');
+  };
+  m.customProgramCacheKey = () => 'scales' + scale;
+  return m;
+}
+const skin = scaled({vertexColors:true, roughness:.5}, 8);
+const plastic = new THREE.MeshStandardMaterial({color:0xf2c318, roughness:.32});
+const tooth = new THREE.MeshStandardMaterial({color:0xe9e1c4, roughness:.08});
+const claw = new THREE.MeshStandardMaterial({color:0x1c1712, roughness:.3});
+const eyeMat = new THREE.MeshStandardMaterial({color:0xffa51e, roughness:.05, emissive:0x6a3200});
+const pupil = new THREE.MeshStandardMaterial({color:0x050302, roughness:.05});
+const lid = new THREE.MeshStandardMaterial({color:0x24401f, roughness:.6});
+
+/* ---------- parts ---------- */
+const dino = new THREE.Group(), head = new THREE.Group(), parts = [];
+scene.add(dino);
+const mesh = (g, m, parent=dino) => {
+  const o = new THREE.Mesh(g, m); o.castShadow = o.receiveShadow = true; parent.add(o); parts.push([o,m]); return o;
+};
+const skinMesh = mesh(geo, skin); skinMesh.frustumCulled = false;
+const PIVOT = new V(2.7,4.4,0);
+head.position.copy(PIVOT); dino.add(head);
+
+const UP = new V(0,1,0);
+function spike(parent, base, dir, r, len, m) { // cone rooted at base, pointing along dir
+  dir.normalize();
+  const o = mesh(new THREE.ConeGeometry(r,len,8), m, parent);
+  o.position.copy(base).addScaledVector(dir, len*.4);
+  o.quaternion.setFromUnitVectors(UP, dir);
+}
+// teeth: walk from inside the mouth gap to the jaw surface, root the cone just inside it
+function mouthSurface(list, x, z, fromY, dy) {
+  for (let y=fromY; Math.abs(y-fromY)<.8; y+=dy) if (group(list,x,y,z,.2)<0) return y;
+  return null;
+}
+const axisY = (x, a) => { for (let i=0;i<a.length-1;i++) if (x<=a[i+1][0]) return lerp(a[i][1],a[i+1][1],(x-a[i][0])/(a[i+1][0]-a[i][0])); return a.at(-1)[1]; };
+for (const s of [1,-1]) for (let i=0;i<9;i++) {
+  const x = 4.0 + i*.14, big = i%2 ? .8 : 1.1;
+  for (const [list, axis, w, dir] of [
+    [body, [[4,5.1],[5.15,4.92]], lerp(.3,.17,i/8), -1],
+    [jaw,  [[3.45,4.72],[4,4.3],[4.9,4.06]], lerp(.19,.1,i/8), 1]]) {
+    if (dir>0 && x>4.95) continue;
+    const xx = dir>0 ? x-.04 : x;
+    const y = mouthSurface(list, xx, s*w, axisY(xx,axis)+dir*.62, -dir*.01);
+    if (y !== null) spike(head, new V(xx, y - dir*.03, s*w).sub(PIVOT), new V(0,dir,s*.18), .055*big, .21*big, tooth);
+  }
+}
+const eyes = [];
+for (const s of [1,-1]) {
+  const e = new THREE.Group(); e.position.set(4.18,5.3,s*.47).sub(PIVOT); head.add(e);
+  mesh(new THREE.SphereGeometry(.12,20,14), eyeMat, e);
+  mesh(new THREE.SphereGeometry(.05,10,8), pupil, e).position.set(.025,0,s*.095);
+  const l = mesh(new THREE.SphereGeometry(.135,16,10), lid, e); l.visible = false; eyes.push(l);
+  const f = s>0 ? .5 : -.45;
+  for (const t of [-.32,0,.32]) spike(dino, new V(.85+f-Math.abs(t)*.5,.11,s*.95+t), new V(1,-.25,t*.5), .075, .3, claw);
+  for (const t of [-.06,.06]) spike(dino, new V(2.75,2.9,s*.82+t), new V(1,-.6,t), .045, .22, claw);
+  spike(head, new V(5.1,5.1,s*.17).sub(PIVOT), new V(.3,1,s*.4), .06, .1, claw); // nostril bumps
+}
+// feet on the ground
+dino.updateMatrixWorld(true);
+dino.position.y = -.01 - Math.min(...pos.filter((_,i) => i%3===1));
+
+/* ---------- animation: breathe, blink, head turn ---------- */
+const P = geo.attributes.position.array, Nr = geo.attributes.normal.array;
+const headW = new Float32Array(N), chestW = new Float32Array(N);
+for (let i=0;i<N;i++) {
+  const x=pos[i*3], y=pos[i*3+1];
+  headW[i] = y>3 ? smoothstep(x,2.4,3.5) : 0;
+  chestW[i] = Math.exp(-((x-1)**2 + (y-3.6)**2)/1.3);
+}
+function animate(t) {
+  const yaw = Math.sin(t*.45)*.33, breath = Math.sin(t*1.7)*.045;
+  for (let i=0;i<N;i++) {
+    const k=i*3, a=yaw*headW[i], c=Math.cos(a), s=Math.sin(a), b=breath*chestW[i];
+    const x=pos[k]+nor[k]*b-PIVOT.x, z=pos[k+2]+nor[k+2]*b;
+    P[k]=PIVOT.x+x*c+z*s; P[k+1]=pos[k+1]+nor[k+1]*b; P[k+2]=z*c-x*s;
+    Nr[k]=nor[k]*c+nor[k+2]*s; Nr[k+2]=nor[k+2]*c-nor[k]*s;
+  }
+  geo.attributes.position.needsUpdate = geo.attributes.normal.needsUpdate = true;
+  head.rotation.y = yaw;
+  const shut = (t % 3.7) < .14;
+  for (const l of eyes) l.visible = shut;
+}
+
+/* ---------- lights ---------- */
+const key = new THREE.DirectionalLight(0xdfe9ff, 4.5);
+key.position.set(6,11,9); key.target.position.set(0,2,0);
+key.shadow.mapSize.set(2048,2048);
+key.shadow.radius = 6; key.shadow.blurSamples = 12; key.shadow.bias = -.0004;
+Object.assign(key.shadow.camera, {left:-10,right:10,top:10,bottom:-10,near:1,far:40});
+const ambient = new THREE.AmbientLight(0xffffff, .5);
+scene.add(key, key.target, ambient);
+
+const LAMPS = [[-9,6,-8,0xff8a2a],[8,7,-10,0x2ad0ff],[2,8,-16,0xff3f8e],[-14,5,6,0xffc46b]];
+function skyEnv() {
+  const w=512, h=256, d=new Float32Array(w*h*4), dirs = LAMPS.map(l => [new V(l[0],l[1],l[2]).normalize(), new THREE.Color(l[3])]), v=new V();
+  for (let j=0;j<h;j++) for (let i=0;i<w;i++) {
+    const lat=((j+.5)/h-.5)*Math.PI, lon=((i+.5)/w-.5)*Math.PI*2;
+    v.set(Math.cos(lat)*Math.cos(lon), Math.sin(lat), Math.cos(lat)*Math.sin(lon));
+    const up = Math.max(v.y,0);
+    let r=.05+.02*(1-up), g=.07+.05*(1-up), b=.14+.12*(1-up);
+    if (v.y<0) { r=g=b=.02; }
+    for (const [dir,c] of dirs) { const k = Math.pow(Math.max(v.dot(dir),0), 600)*45 + Math.pow(Math.max(v.dot(dir),0), 30)*.12; r+=c.r*k; g+=c.g*k; b+=c.b*k; }
+    d.set([r,g,b,1], (j*w+i)*4);
+  }
+  const tex = new THREE.DataTexture(d,w,h,THREE.RGBAFormat,THREE.FloatType);
+  tex.mapping = THREE.EquirectangularReflectionMapping; tex.magFilter = tex.minFilter = THREE.LinearFilter; tex.needsUpdate = true;
+  const pm = new THREE.PMREMGenerator(renderer), env = pm.fromEquirectangular(tex).texture;
+  pm.dispose(); tex.dispose();
+  return env;
+}
+const env = skyEnv();
+
+/* ---------- wet ground with planar reflection ---------- */
+const mirrorRT = new THREE.WebGLRenderTarget(1,1,{type:THREE.HalfFloatType});
+const mirrorCam = new THREE.PerspectiveCamera();
+const U = {tMirror:{value:mirrorRT.texture}, mirrorMat:{value:new THREE.Matrix4()}, wet:{value:0}, time:{value:0}};
+const groundMat = new THREE.MeshStandardMaterial({color:0x34373c, roughness:.95});
+groundMat.onBeforeCompile = s => {
+  Object.assign(s.uniforms, U);
+  s.vertexShader = 'varying vec3 vW;\n' + s.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n vW = (modelMatrix*vec4(position,1.)).xyz;');
+  s.fragmentShader = `uniform sampler2D tMirror; uniform mat4 mirrorMat; uniform float wet,time; varying vec3 vW;
+    float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5);}
+    float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h(i),h(i+vec2(1,0)),f.x),mix(h(i+vec2(0,1)),h(i+1.),f.x),f.y);}
+    ` + s.fragmentShader
+    .replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.rgb *= (.7 + .6*vn(vW.xz*9.)) * mix(1.,.45,wet);')
+    .replace('#include <opaque_fragment>', `
+      vec2 rip = vec2(vn(vW.xz*2.3+time*.7), vn(vW.xz*2.3-time*.6+7.))-.5;
+      vec4 mc = mirrorMat*vec4(vW,1.);
+      vec3 refl = texture2D(tMirror, mc.xy/mc.w + rip*.012).rgb;
+      outgoingLight = mix(outgoingLight, outgoingLight*.5 + refl*.85, wet);
+      #include <opaque_fragment>`);
+};
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(200,200).rotateX(-Math.PI/2), groundMat);
+ground.receiveShadow = true; scene.add(ground);
+function renderMirror() {
+  mirrorCam.position.copy(camera.position).y *= -1;
+  mirrorCam.lookAt(look.x, -look.y, look.z);
+  mirrorCam.projectionMatrix.copy(camera.projectionMatrix);
+  mirrorCam.updateMatrixWorld();
+  U.mirrorMat.value.set(.5,0,0,.5, 0,.5,0,.5, 0,0,.5,.5, 0,0,0,1).multiply(mirrorCam.projectionMatrix).multiply(mirrorCam.matrixWorldInverse);
+  ground.visible = false;
+  renderer.setRenderTarget(mirrorRT); renderer.render(scene, mirrorCam);
+  ground.visible = true;
+}
+
+/* ---------- volumetric fog ---------- */
+const sceneRT = new THREE.WebGLRenderTarget(1,1,{type:THREE.HalfFloatType, samples:4, depthTexture:new THREE.DepthTexture()});
+const fogRT = new THREE.WebGLRenderTarget(1,1,{type:THREE.HalfFloatType});
+const nd = new Uint8Array(32**3).map(() => Math.random()*256);
+const noise = new THREE.Data3DTexture(nd,32,32,32);
+noise.format = THREE.RedFormat; noise.magFilter = noise.minFilter = THREE.LinearFilter;
+noise.wrapS = noise.wrapT = noise.wrapR = THREE.RepeatWrapping; noise.unpackAlignment = 1; noise.needsUpdate = true;
+const quadCam = new THREE.OrthographicCamera(-1,1,1,-1,0,1), quad = new THREE.Mesh(new THREE.PlaneGeometry(2,2));
+quad.frustumCulled = false;
+const vs = 'varying vec2 vUv; void main(){vUv=uv; gl_Position=vec4(position.xy,0.,1.);}';
+const fogMat = new THREE.ShaderMaterial({vertexShader:vs, depthTest:false, uniforms:{
+  tDepth:{value:sceneRT.depthTexture}, noise:{value:noise}, invPV:{value:new THREE.Matrix4()}, time:U.time, focus:{value:20},
+  lampPos:{value:LAMPS.map(l => new V(l[0],l[1],l[2]))}, lampCol:{value:LAMPS.map(l => new THREE.Color(l[3]))}},
+  fragmentShader:`precision highp sampler3D;
+  uniform sampler2D tDepth; uniform sampler3D noise; uniform mat4 invPV; uniform float time,focus; uniform vec3 lampPos[4],lampCol[4]; varying vec2 vUv;
+  void main(){
+    vec4 p = invPV*vec4(vUv*2.-1., texture2D(tDepth,vUv).x*2.-1., 1.);
+    vec3 ray = p.xyz/p.w - cameraPosition; float len = min(length(ray), focus+30.); vec3 dir = normalize(ray);
+    float dt = len/40., t = dt*fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5), T = 1.; vec3 L = vec3(0);
+    for(int i=0;i<40;i++){
+      vec3 q = cameraPosition + dir*t;
+      float n = texture(noise, q*.055+vec3(time*.012,0,time*.007)).r*.7 + texture(noise, q*.15-vec3(time*.02,time*.008,0)).r*.3;
+      float far = smoothstep(focus+2., focus+12., t);
+      float den = (.003 + .1*far) * smoothstep(.25,.75,n) * 2. * exp(-max(q.y,0.)*.09);
+      vec3 c = vec3(.02,.032,.058);
+      for(int k=0;k<4;k++){ vec3 d = q-lampPos[k]; c += lampCol[k]*6./(8.+dot(d,d)); }
+      float a = 1.-exp(-den*dt); L += T*a*c; T *= 1.-a; t += dt;
+    }
+    gl_FragColor = vec4(L,T);
+  }`});
+const outMat = new THREE.ShaderMaterial({vertexShader:vs, depthTest:false, uniforms:{tScene:{value:sceneRT.texture}, tFog:{value:fogRT.texture}, fog:{value:0}},
+  fragmentShader:`uniform sampler2D tScene,tFog; uniform float fog; varying vec2 vUv;
+  void main(){ vec4 f = texture2D(tFog,vUv); vec3 c = texture2D(tScene,vUv).rgb;
+    gl_FragColor = vec4(mix(c, c*f.a+f.rgb, fog),1.);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+  }`});
+
+/* ---------- toggles ---------- */
+const names = ['PBR Materials','Soft Shadows','HDRI Lighting','Planar Reflection','Volumetric Fog'];
+const on = [false,false,false,false,false], buttons = [], bar = document.getElementById('bar');
+let timer;
+function set(i, v) {
+  on[i] = v; buttons[i].setAttribute('aria-pressed', v);
+  if (i===0) for (const [o,m] of parts) o.material = v ? m : plastic;
+  if (i===1) key.castShadow = v;
+  if (i===2) { scene.environment = v ? env : null; scene.background = v ? env : new THREE.Color(0x070a12); ambient.intensity = v ? 0 : .5; }
+  if (i===3) U.wet.value = v ? 1 : 0;
+  if (i===4) outMat.uniforms.fog.value = v ? 1 : 0;
+  document.getElementById('count').textContent = on.filter(Boolean).length + '/5';
+}
+names.forEach((name,i) => {
+  const b = document.createElement('button'); b.textContent = name; bar.append(b); buttons.push(b);
+  b.onclick = () => { clearInterval(timer); set(i, !on[i]); };
+  set(i,false);
+});
+scene.backgroundBlurriness = .04; scene.backgroundIntensity = .45; scene.environmentIntensity = 1.3;
+document.getElementById('play').onclick = () => {
+  clearInterval(timer);
+  names.forEach((_,i) => set(i,false));
+  let i = 0;
+  timer = setInterval(() => { set(i++, true); if (i===5) clearInterval(timer); }, 1500);
+};
+
+/* ---------- camera: circle at knee height, fit dinosaur + reflection ---------- */
+const box = [];
+for (let i=0;i<N;i+=23) box.push(new V(pos[i*3], pos[i*3+1], pos[i*3+2]));
+box.push(new V(-6.5,3.4,0), new V(5.45,4.9,0), new V(5,4,.9), new V(5,4,-.9), new V(4,6,0));
+const look = new V(-.4,1.3,0), EYE = 1.7, fwd = new V(), side = new V(), rel = new V();
+function placeCamera(t) {
+  const a = .35 + t*.12;
+  fwd.set(-Math.sin(a), 0, -Math.cos(a)); side.set(Math.cos(a), 0, -Math.sin(a));
+  const tv = Math.tan(THREE.MathUtils.degToRad(camera.fov/2)), th = tv*camera.aspect;
+  let d = 8;
+  for (const p of box) for (const [y, mirrored] of [[p.y,false],[-p.y*.85,true]]) {
+    rel.set(p.x, y, p.z).sub(look);
+    const depth = rel.dot(fwd), x = Math.abs(rel.dot(side));
+    // bottom margin keeps feet and reflection above the buttons
+    d = Math.max(d, x/(th*.92) - depth, (rel.y>0 ? rel.y/(tv*.92) : -rel.y/(tv*(mirrored?.8:.7))) - depth);
+  }
+  camera.position.copy(look).addScaledVector(fwd, -d).setY(EYE);
+  camera.lookAt(look);
+  fogMat.uniforms.focus.value = d;
+}
+
+function resize() {
+  const w = innerWidth, h = innerHeight, pr = Math.min(devicePixelRatio, 1.25);
+  renderer.setPixelRatio(pr); renderer.setSize(w,h);
+  camera.aspect = w/h; camera.updateProjectionMatrix();
+  sceneRT.setSize(w*pr|0, h*pr|0);
+  mirrorRT.setSize(w*pr*.6|0, h*pr*.6|0);
+  fogRT.setSize(w*pr*.5|0, h*pr*.5|0);
+}
+addEventListener('resize', resize); resize();
+
+renderer.setAnimationLoop(ms => {
+  const t = ms/1000; U.time.value = t;
+  animate(t); placeCamera(t); camera.updateMatrixWorld();
+  if (on[3]) renderMirror();
+  renderer.setRenderTarget(sceneRT); renderer.render(scene, camera);
+  if (on[4]) {
+    fogMat.uniforms.invPV.value.multiplyMatrices(camera.matrixWorld, camera.projectionMatrixInverse);
+    quad.material = fogMat; renderer.setRenderTarget(fogRT); renderer.render(quad, camera);
+  }
+  quad.material = outMat; renderer.setRenderTarget(null); renderer.render(quad, quadCam);
+  document.body.dataset.frames = +(document.body.dataset.frames||0)+1;
+});
+</script></body></html>
